@@ -1,0 +1,17 @@
+# Normalisasi line ending agar repo yang dibangun di Windows aman dijalankan di Linux.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Aset biner tidak boleh diubah line ending-nya.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.avif binary
+*.ico binary
+*.woff binary
+*.woff2 binary

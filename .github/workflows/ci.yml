@@ -1,0 +1,67 @@
+name: CI (Build & Test)
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXT_TELEMETRY_DISABLED: '1'
+  NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://www.aranyaubud.com' }}
+  NEXT_PUBLIC_BOOKING_ENGINE_URL: ${{ vars.NEXT_PUBLIC_BOOKING_ENGINE_URL }}
+  NEXT_PUBLIC_SANITY_PROJECT_ID: ${{ vars.NEXT_PUBLIC_SANITY_PROJECT_ID }}
+  NEXT_PUBLIC_SANITY_DATASET: ${{ vars.NEXT_PUBLIC_SANITY_DATASET || 'production' }}
+  NEXT_PUBLIC_SANITY_API_VERSION: ${{ vars.NEXT_PUBLIC_SANITY_API_VERSION || '2025-02-19' }}
+  NEXT_PUBLIC_GA_ID: ${{ vars.NEXT_PUBLIC_GA_ID }}
+  NEXT_PUBLIC_GTM_ID: ${{ vars.NEXT_PUBLIC_GTM_ID }}
+  NEXT_PUBLIC_META_PIXEL_ID: ${{ vars.NEXT_PUBLIC_META_PIXEL_ID }}
+  NEXT_IMAGE_UNOPTIMIZED: ${{ vars.NEXT_IMAGE_UNOPTIMIZED }}
+
+jobs:
+  build-and-test:
+    name: Typecheck, Lint, Build & Smoke Test Standalone
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build Next.js (standalone)
+        run: npm run build
+
+      - name: Package paket shared hosting cPanel
+        run: npm run package:cpanel
+
+      - name: Smoke test paket release (app.js + standalone server)
+        run: npm run test:standalone
+
+      - name: Simpan arsip siap upload ke cPanel sebagai artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aranya-ubud-cpanel-${{ github.sha }}
+          path: release/aranya-ubud-cpanel.tar.gz
+          retention-days: 7

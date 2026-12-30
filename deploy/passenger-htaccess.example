@@ -1,0 +1,19 @@
+# CONTOH SAJA — JANGAN di-upload menimpa .htaccess milik cPanel!
+#
+# cPanel "Setup Node.js App" otomatis membuat dan mengelola .htaccess di document
+# root domain Anda. Biarkan cPanel yang menulis file ini. Workflow deploy sudah
+# mengecualikan `.htaccess` agar tidak pernah tertimpa.
+#
+# Isi yang dihasilkan cPanel biasanya mirip seperti ini (path & binary menyesuaikan):
+# <IfModule mod_passenger.c>
+#   PassengerEnabled on
+#   PassengerAppType node
+#   PassengerAppRoot /home/USERNAME/aranya-app
+#   PassengerBaseURI /
+#   PassengerStartupFile app.js
+#   PassengerNodejs /opt/alt/nodejs22/bin/node
+#   PassengerAppEnv production
+# </IfModule>
+
+# Jika hosting Anda menyarankan restart lewat .htaccess atau mengalami 503 setelah
+# mengubah konfigurasi cPanel, cukup klik "Restart App" di halaman Setup Node.js App.

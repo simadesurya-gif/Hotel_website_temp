@@ -1,0 +1,15 @@
+node_modules
+.next
+release
+build
+out
+.git
+.github
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+coverage
+.vscode
+.idea

@@ -1,0 +1,24 @@
+---
+# Template untuk fitur cPanel -> Git™ Version Control ("Deploy HEAD Commit").
+#
+# Cara pakai (opsional — metode utama yang direkomendasikan adalah GitHub Actions
+# di .github/workflows/deploy-cpanel.yml yang build di luar shared hosting):
+#
+# 1. Salin file ini ke ROOT repository Anda dengan nama `.cpanel.yml` (atau ganti
+#    isi `.cpanel.yml` yang sudah ada).
+# 2. Di cPanel -> Git™ Version Control -> Create:
+#      - Repository URL : https://github.com/USERNAME/REPO.git
+#      - Repository Path: aranya-repo   (folder kloning repo, di luar Application Root)
+# 3. Edit DEPLOYPATH di bawah ke Application Root Node.js App Anda
+#      (mis. /home/USERNAME/aranya-app — tempat app.js dijalankan Passenger).
+# 4. Buat file `.env.production` berisi variabel NEXT_PUBLIC_* di folder kloning
+#    repo (`/home/USERNAME/aranya-repo/.env.production`) SEBELUM klik Deploy,
+#    karena NEXT_PUBLIC_* dibaca saat build di server.
+# 5. Klik "Manage" -> "Pull or Deploy" -> "Deploy HEAD Commit".
+#    Anda juga bisa membuat Cron Job cPanel untuk otomatis pull & deploy berkala:
+#      cd /home/USERNAME/aranya-repo && git pull origin main && bash scripts/cpanel-git-deploy.sh /home/USERNAME/aranya-app
+
+deployment:
+  tasks:
+    - export DEPLOYPATH=/home/USERNAME/aranya-app
+    - bash "$REPOSITORY_PATH/scripts/cpanel-git-deploy.sh" "$DEPLOYPATH"

@@ -1,0 +1,253 @@
+name: Deploy ke Shared Hosting (cPanel Node.js)
+
+# Alur sinkronisasi live:
+#   git push origin main
+#     -> GitHub Actions build & test paket standalone (di luar server hosting)
+#     -> Upload isi release/cpanel ke Application Root di hosting (FTPS atau SSH/rsync)
+#     -> tmp/restart.txt diperbarui -> Phusion Passenger restart aplikasi Node.js
+#     -> Verifikasi otomatis ke URL produksi (/api/health dan /id)
+#
+# Build TIDAK dijalankan di shared hosting, sehingga hemat RAM & CPU hosting.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Simulasi upload saja (dry-run) — tidak mengubah file di server'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Jangan pernah membatalkan proses upload yang sedang berjalan agar file di server
+# tidak setengah tertulis. Deploy berikutnya mengantre.
+concurrency:
+  group: deploy-cpanel-production
+  cancel-in-progress: false
+
+env:
+  NEXT_TELEMETRY_DISABLED: '1'
+  DEPLOY_METHOD: ${{ vars.DEPLOY_METHOD || 'ftp' }}
+  NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || secrets.NEXT_PUBLIC_SITE_URL || 'https://www.aranyaubud.com' }}
+  NEXT_PUBLIC_BOOKING_ENGINE_URL: ${{ vars.NEXT_PUBLIC_BOOKING_ENGINE_URL }}
+  NEXT_PUBLIC_SANITY_PROJECT_ID: ${{ vars.NEXT_PUBLIC_SANITY_PROJECT_ID }}
+  NEXT_PUBLIC_SANITY_DATASET: ${{ vars.NEXT_PUBLIC_SANITY_DATASET || 'production' }}
+  NEXT_PUBLIC_SANITY_API_VERSION: ${{ vars.NEXT_PUBLIC_SANITY_API_VERSION || '2025-02-19' }}
+  NEXT_PUBLIC_GA_ID: ${{ vars.NEXT_PUBLIC_GA_ID }}
+  NEXT_PUBLIC_GTM_ID: ${{ vars.NEXT_PUBLIC_GTM_ID }}
+  NEXT_PUBLIC_META_PIXEL_ID: ${{ vars.NEXT_PUBLIC_META_PIXEL_ID }}
+  NEXT_IMAGE_UNOPTIMIZED: ${{ vars.NEXT_IMAGE_UNOPTIMIZED }}
+  # Proxy boolean agar `if:` tidak perlu merujuk context secrets secara langsung.
+  HAS_SSH_FOR_RESTART: ${{ secrets.SSH_PRIVATE_KEY != '' && secrets.SSH_HOST != '' && secrets.SSH_USER != '' && secrets.SSH_REMOTE_DIR != '' }}
+
+jobs:
+  deploy:
+    name: Build, Test, Upload & Restart Node.js App
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & Lint
+        run: |
+          npm run typecheck
+          npm run lint
+
+      - name: Build Next.js standalone
+        run: npm run build
+
+      - name: Package paket cPanel + bersihkan file .env rahasia
+        run: npm run package:cpanel
+
+      - name: Uji paket release sebelum menyentuh server produksi
+        run: npm run test:standalone
+
+      - name: Upload arsip .tar.gz ke GitHub Artifact (cadangan manual)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpanel-deploy-${{ github.sha }}
+          path: release/aranya-ubud-cpanel.tar.gz
+          retention-days: 14
+
+      - name: Siapkan konfigurasi deploy
+        shell: bash
+        run: |
+          if [ "$DEPLOY_METHOD" != "ftp" ] && [ "$DEPLOY_METHOD" != "ssh" ]; then
+            echo "::error::DEPLOY_METHOD harus 'ftp' atau 'ssh' (saat ini: $DEPLOY_METHOD)."
+            exit 1
+          fi
+
+          # Pastikan server-dir FTP selalu diakhiri '/' (syarat FTP-Deploy-Action).
+          REMOTE_DIR="${{ secrets.FTP_REMOTE_DIR }}"
+          if [ -z "$REMOTE_DIR" ]; then
+            REMOTE_DIR="${{ vars.FTP_REMOTE_DIR }}"
+          fi
+          if [ -z "$REMOTE_DIR" ]; then
+            echo "::error::Secrets/Variable FTP_REMOTE_DIR belum diisi (contoh: /home/USERNAME/aranya-app/)."
+            exit 1
+          fi
+          case "$REMOTE_DIR" in
+            */) ;;
+            *) REMOTE_DIR="$REMOTE_DIR/" ;;
+          esac
+          echo "FTP_SERVER_DIR=$REMOTE_DIR" >> "$GITHUB_ENV"
+
+          if [ -z "${{ secrets.FTP_SERVER }}" ] && [ "$DEPLOY_METHOD" = "ftp" ]; then
+            echo "::error::Secrets FTP_SERVER, FTP_USERNAME, dan FTP_PASSWORD belum diisi di Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      # ── Opsi A (default): Upload via FTP / FTPS ─────────────────────────────
+      - name: Sinkronisasi file ke hosting via FTP/FTPS
+        if: env.DEPLOY_METHOD == 'ftp'
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ${{ vars.FTP_PROTOCOL || 'ftps' }}
+          port: ${{ vars.FTP_PORT || '21' }}
+          security: loose
+          local-dir: ./release/cpanel/
+          server-dir: ${{ env.FTP_SERVER_DIR }}
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          # WAJIB false: mencegah penghapusan .htaccess, .env, .well-known di server.
+          dangerous-clean-slate: false
+          timeout: 120000
+          exclude: |
+            **/.git*
+            **/.git*/**
+            .env
+            .env.local
+            .env.production
+            .env.development
+            .htaccess
+            .htaccess.*
+            .user.ini
+            php.ini
+            .ftp-deploy-sync-state.json
+            logs/**
+            log/**
+            stderr.log
+            .well-known/**
+            .next/cache/**
+            node_modules/.cache/**
+
+      # ── Opsi B: Sinkronisasi via SSH + rsync (untuk hosting dengan SSH aktif) ─
+      - name: Sinkronisasi file ke hosting via SSH/rsync
+        if: env.DEPLOY_METHOD == 'ssh'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_REMOTE_DIR: ${{ secrets.SSH_REMOTE_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ] || [ -z "$SSH_REMOTE_DIR" ]; then
+            echo "::error::Untuk DEPLOY_METHOD=ssh, isi secrets SSH_HOST, SSH_USER, SSH_PRIVATE_KEY, dan SSH_REMOTE_DIR."
+            exit 1
+          fi
+          # Pengaman agar rsync --delete tidak mengarah ke root atau folder home langsung.
+          case "$SSH_REMOTE_DIR" in
+            ""|"/"|"/home"|"/home/"|"$HOME"|"$HOME/") 
+              echo "::error::SSH_REMOTE_DIR terlalu berbahaya untuk rsync --delete: '$SSH_REMOTE_DIR'. Arahkan ke folder Application Root Node.js (mis. /home/USER/aranya-app)."
+              exit 1
+              ;;
+          esac
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          rsync -az --delete \
+            -e "ssh -i ~/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes" \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='.htaccess' \
+            --exclude='.htaccess.*' \
+            --exclude='.user.ini' \
+            --exclude='php.ini' \
+            --exclude='logs/' \
+            --exclude='log/' \
+            --exclude='stderr.log' \
+            --exclude='.well-known/' \
+            --exclude='.next/cache/' \
+            --exclude='node_modules/.cache/' \
+            --exclude='tmp/' \
+            ./release/cpanel/ "$SSH_USER@$SSH_HOST:$SSH_REMOTE_DIR/"
+
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "mkdir -p '$SSH_REMOTE_DIR/tmp' && touch '$SSH_REMOTE_DIR/tmp/restart.txt'"
+
+          rm -f ~/.ssh/deploy_key
+
+      # ── Restart tambahan via SSH (opsional bila secrets SSH diisi pada mode FTP) ─
+      - name: Sentuh tmp/restart.txt via SSH (opsional, memastikan restart Passenger)
+        if: env.DEPLOY_METHOD == 'ftp' && env.HAS_SSH_FOR_RESTART == 'true'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_REMOTE_DIR: ${{ secrets.SSH_REMOTE_DIR }}
+        shell: bash
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/restart_key
+          chmod 600 ~/.ssh/restart_key
+          ssh-keyscan -p "$SSH_PORT" "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -i ~/.ssh/restart_key -p "$SSH_PORT" -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "mkdir -p '$SSH_REMOTE_DIR/tmp' && touch '$SSH_REMOTE_DIR/tmp/restart.txt'"
+          rm -f ~/.ssh/restart_key
+
+      # ── Verifikasi situs live ────────────────────────────────────────────────
+      - name: Verifikasi situs produksi live
+        if: ${{ ! (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        shell: bash
+        run: |
+          SITE_URL="${{ env.NEXT_PUBLIC_SITE_URL }}"
+          SITE_URL="${SITE_URL%/}"
+
+          echo "Menunggu Passenger memuat ulang aplikasi di $SITE_URL ..."
+          sleep 10
+
+          for attempt in $(seq 1 12); do
+            echo "Percobaan $attempt/12..."
+            HEALTH=$(curl -fsSL --max-time 20 "$SITE_URL/api/health" || true)
+            CODE_ID=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$SITE_URL/id" || true)
+
+            if echo "$HEALTH" | grep -q '"ok":true' && [ "$CODE_ID" = "200" ]; then
+              echo "Situs live OK: /api/health=$HEALTH, /id=$CODE_ID"
+              VERSION_JSON=$(curl -fsSL --max-time 15 "$SITE_URL/deploy-version.json?nocache=${{ github.sha }}" || true)
+              echo "Info deploy-version.json di server: $VERSION_JSON"
+              echo "Catatan: bila sha di deploy-version.json belum sama dengan ${{ github.sha }}, kemungkinan cache LiteSpeed/cPanel CDN belum kedaluwarsa."
+              exit 0
+            fi
+
+            echo "Belum siap (health='$HEALTH', /id status=$CODE_ID). Menunggu 10 detik..."
+            sleep 10
+          done
+
+          echo "::error::Situs produksi tidak merespons normal setelah deploy. Periksa log Passenger di cPanel (stderr.log / Passenger log)."
+          exit 1
